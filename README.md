@@ -1,3 +1,4 @@
+<<<<<<< HEAD
 # Calculadora de torres de refrigeración · MEC 3338
 
 Aplicación web que reproduce el método incremental de la hoja de cálculo del curso
@@ -168,3 +169,7 @@ Excel en español la abre directamente.
 - El modelo es el incremental del curso, no un diseño mecánico de torre.
 - La presión de saturación es la de Antoine del Excel; no se ofrece ASHRAE.
 - Pendiente: pestañas comparativas con Merkel y ε-NTU.
+=======
+# calculadora-termica
+Calculadora termica para calcular las torres de refrigeración
+>>>>>>> e26f7090ab51cf693990db4519c1f9ae7214cec7
