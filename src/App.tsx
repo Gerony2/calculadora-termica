@@ -1,7 +1,6 @@
 import { useMemo, useState } from 'react';
 import {
   DEFAULT_INPUTS,
-  EXCEL_INPUTS,
   calculateAll,
   validateInputs,
   type CalculationBundle,
@@ -79,15 +78,6 @@ export default function App() {
     setDetailTab('estados');
   };
 
-  const loadExcelExample = () => {
-    if (document.activeElement instanceof HTMLElement) {
-      document.activeElement.blur();
-    }
-    setInputs(EXCEL_INPUTS);
-    setScenarioTab('corrected');
-    setDetailTab('estados');
-  };
-
   return (
     <div className="app">
       <header className="topbar">
@@ -105,9 +95,6 @@ export default function App() {
             <CheckIcon className="badge-icon" />
             Método incremental
           </span>
-          <button type="button" className="button button--ghost" onClick={loadExcelExample}>
-            Ejemplo Excel
-          </button>
           <button type="button" className="button button--ghost" onClick={reset}>
             <ResetIcon className="button__icon" />
             Restablecer

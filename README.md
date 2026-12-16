@@ -109,12 +109,9 @@ con `W₂ = 0.024` y `Δh = 3.1`) se muestra como diagnóstico en la comparació
 
 ## Ejemplo de referencia
 
-La aplicación arranca con **condiciones al nivel del mar** (`P = 101 325 Pa`) y
-mantiene el resto de entradas del caso del curso. Las suposiciones iniciales de
-`W₂` y `Δh` también se ajustan al nivel del mar (`0.015 kg/kg` y `1.98 kJ/kg`),
-porque con los valores de la hoja la columna **Excel** dejaría de tener sentido.
-El botón **Ejemplo Excel** recarga el caso de la hoja, con `P = 65 000 Pa`, que
-es el que fijan las pruebas.
+La aplicación arranca con el **ejemplo del curso** a `P = 65 000 Pa`, que es
+también el caso que fijan las pruebas. El botón **Restablecer** recarga esas
+entradas.
 
 Entradas del ejemplo: `L = 6.7 kg/s`, `Ti = 35 °C`, `Ts = 25 °C`, `V̇ = 8.7 m³/s`,
 aire a `18 °C` y `45 %`, `P = 65 000 Pa`, `Le = 0.8989` (constante).

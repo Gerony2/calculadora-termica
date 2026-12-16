@@ -63,19 +63,8 @@ export const EXCEL_INPUTS: TowerInputs = {
   dh: 3.1,
 };
 
-/**
- * Initial state of the app: the same tower at sea level.
- *
- * W₂ and Δh are only starting guesses for the solver; at 101 325 Pa the
- * workbook guesses (0.024 kg/kg and 3.1 kJ/kg) are far from the balance and
- * would make the literal column meaningless, so sea-level guesses are used.
- */
-export const DEFAULT_INPUTS: TowerInputs = {
-  ...EXCEL_INPUTS,
-  pressure: 101325,
-  w2: 0.015,
-  dh: 1.98,
-};
+/** Initial state of the app: the course workbook case. */
+export const DEFAULT_INPUTS: TowerInputs = { ...EXCEL_INPUTS };
 
 export interface StateRow {
   index: number;

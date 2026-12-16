@@ -143,22 +143,21 @@ describe('método incremental · ejemplo MEC 3338', () => {
   });
 });
 
-describe('condiciones iniciales al nivel del mar', () => {
-  it('arranca a 101 325 Pa', () => {
-    expect(DEFAULT_INPUTS.pressure).toBe(101325);
-    expect(EXCEL_INPUTS.pressure).toBe(65000);
+describe('estado inicial de la aplicación', () => {
+  it('arranca con el ejemplo del Excel a 65 000 Pa', () => {
+    expect(DEFAULT_INPUTS).toEqual(EXCEL_INPUTS);
+    expect(DEFAULT_INPUTS.pressure).toBe(65000);
     expect(validateInputs(DEFAULT_INPUTS)).toEqual([]);
   });
 
-  it('calcula los dos escenarios sin errores', () => {
+  it('reproduce el ejemplo del Excel sin errores', () => {
     const bundle = calculateAll(DEFAULT_INPUTS);
 
     expect(bundle.literal.states).toHaveLength(15);
-    expect(Math.abs(bundle.literal.finalState.waterTemp - 35)).toBeLessThan(0.1);
-    expect(bundle.corrected.converged).toBe(true);
+    expect(bundle.literal.label).toBe('Excel');
+    close(bundle.literal.ntu, 0.5144471683879484);
     close(bundle.corrected.finalState.waterTemp, 35);
-    expect(bundle.corrected.ntu).toBeGreaterThan(0.45);
-    expect(bundle.corrected.ntu).toBeLessThan(0.6);
+    close(bundle.corrected.ntu, 0.547084924287, 1e-8);
   });
 });
 
