@@ -21,7 +21,11 @@ import {
   relativeHumidity,
   saturationPressurePa,
   specificVolume,
+  wetBulbC,
 } from './psychrometrics';
+
+/** How the inlet air flow is entered: volumetric (m³/s) or mass (kg/s). */
+export type AirFlowMode = 'volumetric' | 'mass';
 
 export interface TowerInputs {
   /** Water mass flow at the hot inlet (kg/s). */
@@ -30,8 +34,12 @@ export interface TowerInputs {
   waterHot: number;
   /** Cold water outlet temperature (°C). */
   waterCold: number;
-  /** Air volumetric flow at the inlet (m³/s). */
+  /** Air volumetric flow at the inlet (m³/s), used when airFlowMode = volumetric. */
   airFlow: number;
+  /** Dry-air mass flow at the inlet (kg/s), used when airFlowMode = mass. */
+  airMassFlow: number;
+  /** Active air flow input. */
+  airFlowMode: AirFlowMode;
   /** Air inlet dry-bulb temperature (°C). */
   airDryBulb: number;
   /** Air inlet relative humidity (%). */
@@ -48,12 +56,23 @@ export interface TowerInputs {
   dh: number;
 }
 
-/** Case of the course workbook (P = 65 000 Pa). */
+/**
+ * Case of the course workbook (P = 65 000 Pa).
+ *
+ * The sheet gives 8.7 m³/s of air at 18 °C, 45 % and 65 000 Pa; `airMassFlow`
+ * is that same flow in kg/s of dry air, computed with the inlet specific
+ * volume so both input modes give the same result.
+ */
+const EXCEL_AIR_MASS_FLOW =
+  8.7 / specificVolume(18, 0.45 * saturationPressurePa(18), 65000);
+
 export const EXCEL_INPUTS: TowerInputs = {
   waterFlow: 6.7,
   waterHot: 35,
   waterCold: 25,
   airFlow: 8.7,
+  airMassFlow: EXCEL_AIR_MASS_FLOW,
+  airFlowMode: 'volumetric',
   airDryBulb: 18,
   airRelHumidity: 45,
   pressure: 65000,
@@ -125,9 +144,28 @@ export interface ScenarioResult {
 }
 
 export interface CalculationBundle {
-  literal: ScenarioResult;
-  intermediate: ScenarioResult;
+  /** Workbook column (13 intervals, fixed assumptions), or null if not physical. */
+  literal: ScenarioResult | null;
+  /** Diagnostic 14-interval column with the same assumptions, or null. */
+  intermediate: ScenarioResult | null;
+  /** Solved column; always present when the inputs are valid and solvable. */
   corrected: ScenarioResult;
+  literalError: string | null;
+  intermediateError: string | null;
+}
+
+/** Specific volume of the inlet air (m³/kg dry air). */
+export function inletSpecificVolume(inputs: TowerInputs): number {
+  const pv =
+    (inputs.airRelHumidity / 100) * saturationPressurePa(inputs.airDryBulb);
+  return specificVolume(inputs.airDryBulb, pv, inputs.pressure);
+}
+
+/** Dry-air mass flow at the inlet (kg/s) according to the active input mode. */
+export function inletAirMassFlow(inputs: TowerInputs): number {
+  return inputs.airFlowMode === 'mass'
+    ? inputs.airMassFlow
+    : inputs.airFlow / inletSpecificVolume(inputs);
 }
 
 function simulateCore(inputs: TowerInputs, w2: number, dh: number): SimulationCore {
@@ -137,7 +175,7 @@ function simulateCore(inputs: TowerInputs, w2: number, dh: number): SimulationCo
   const w1 = humidityRatio(pv1, pressure);
   const h1 = moistAirEnthalpy(inputs.airDryBulb, w1);
   const v1 = specificVolume(inputs.airDryBulb, pv1, pressure);
-  const airMassFlow = inputs.airFlow / v1;
+  const airMassFlow = inletAirMassFlow(inputs);
   const ratio = inputs.waterFlow / airMassFlow;
   const lewis = inputs.lewis;
 
@@ -296,10 +334,10 @@ export function buildLiteral(inputs: TowerInputs, includeLast = false): Scenario
   const used = core.intervals.slice(0, count);
   return summarize(
     'literal',
-    includeLast ? 'Excel · 14 intervalos' : 'Excel',
+    includeLast ? `Excel · ${steps} intervalos` : 'Excel',
     includeLast
-      ? 'Mismas suposiciones, incluyendo el intervalo 14 (diagnóstico)'
-      : '13 de 14 intervalos, tal como la hoja',
+      ? `Mismas suposiciones, incluyendo el intervalo ${steps} (diagnóstico)`
+      : `${used.length} de ${core.intervals.length} intervalos, tal como la hoja`,
     inputs,
     inputs.w2,
     inputs.dh,
@@ -321,10 +359,233 @@ function residual(
   return [last.waterTemp - inputs.waterHot, last.wAir - w2];
 }
 
+const DH_MIN = 1e-6;
+const DH_MAX = 1e4;
+
+interface SolveContext {
+  w1: number;
+  wSatHot: number;
+  /** Upper bound for W₂: saturation at the hot water or L/G (water balance). */
+  wMax: number;
+  rangeW: number;
+  scaleT: number;
+  scaleW: number;
+  tolT: number;
+  tolW: number;
+  ratio: number;
+  steps: number;
+}
+
+interface SolveState {
+  w2: number;
+  dh: number;
+  f: [number, number];
+  iterations: number;
+}
+
+/** Evaluates the residual, returning null when the march leaves the physical domain. */
+function safeResidual(
+  inputs: TowerInputs,
+  w2: number,
+  dh: number,
+): [number, number] | null {
+  try {
+    const f = residual(inputs, w2, dh);
+    return Number.isFinite(f[0]) && Number.isFinite(f[1]) ? f : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Damped Newton / Levenberg–Marquardt on scaled variables
+ *   x = (W₂ − W₁) / (W_max − W₁) ∈ (0, 1),   y = ln(Δh).
+ * Working with x and ln(Δh) keeps the two unknowns well conditioned across
+ * very different tower sizes. Returns null if this starting point fails.
+ */
+function optimizeFrom(
+  inputs: TowerInputs,
+  ctx: SolveContext,
+  w2Start: number,
+  dhStart: number,
+  maxIterations: number,
+): SolveState | null {
+  const { w1, rangeW, scaleT, scaleW, tolT, tolW } = ctx;
+  const xMin = 1e-9;
+  const xMax = 1 - 1e-9;
+  const yMin = Math.log(DH_MIN);
+  const yMax = Math.log(DH_MAX);
+  const h = 1e-6;
+
+  const toW = (x: number) => w1 + x * rangeW;
+  const clampX = (x: number) => Math.min(xMax, Math.max(xMin, x));
+  const clampY = (y: number) => Math.min(yMax, Math.max(yMin, y));
+
+  let x = clampX((w2Start - w1) / rangeW);
+  let y = clampY(Math.log(Math.min(DH_MAX, Math.max(DH_MIN, dhStart))));
+
+  const evalAt = (xx: number, yy: number) =>
+    safeResidual(inputs, toW(xx), Math.exp(yy));
+  const scaled = (f: [number, number]): [number, number] => [
+    f[0] / scaleT,
+    f[1] / scaleW,
+  ];
+  const meritFrom = (f: [number, number]) => {
+    const s = scaled(f);
+    return s[0] * s[0] + s[1] * s[1];
+  };
+  const isConverged = (f: [number, number]) =>
+    Math.abs(f[0]) <= tolT && Math.abs(f[1]) <= tolW;
+
+  let f = evalAt(x, y);
+  if (!f) return null;
+
+  // Keep the best point seen in case the iteration stalls near the solution.
+  let best: { x: number; y: number; f: [number, number] } = { x, y, f };
+  let bestMerit = meritFrom(f);
+  let lambda = 1e-9;
+  let iterations = 0;
+
+  for (let iter = 0; iter < maxIterations; iter += 1) {
+    if (isConverged(f)) {
+      return { w2: toW(x), dh: Math.exp(y), f, iterations };
+    }
+    iterations += 1;
+
+    const sF = scaled(f);
+    const xp = Math.min(xMax, x + h);
+    const xm = Math.max(xMin, x - h);
+    const yp = Math.min(yMax, y + h);
+    const ym = Math.max(yMin, y - h);
+    const fxp = evalAt(xp, y);
+    const fxm = evalAt(xm, y);
+    const fyp = evalAt(x, yp);
+    const fym = evalAt(x, ym);
+
+    const column = (
+      plus: [number, number] | null,
+      minus: [number, number] | null,
+      upper: number,
+      lower: number,
+      coord: number,
+    ): [number, number] | null => {
+      if (plus && minus) {
+        const sp = scaled(plus);
+        const sm = scaled(minus);
+        const step = upper - lower;
+        return [(sp[0] - sm[0]) / step, (sp[1] - sm[1]) / step];
+      }
+      if (plus && upper > coord) {
+        const sp = scaled(plus);
+        const step = upper - coord;
+        return [(sp[0] - sF[0]) / step, (sp[1] - sF[1]) / step];
+      }
+      if (minus && lower < coord) {
+        const sm = scaled(minus);
+        const step = coord - lower;
+        return [(sF[0] - sm[0]) / step, (sF[1] - sm[1]) / step];
+      }
+      return null;
+    };
+
+    const colX = column(fxp, fxm, xp, xm, x);
+    const colY = column(fyp, fym, yp, ym, y);
+    if (!colX || !colY) break;
+
+    const [j00, j10] = colX;
+    const [j01, j11] = colY;
+    const currentMerit = meritFrom(f);
+    let moved = false;
+
+    // Try a Newton step first (small λ); if it fails, add damping (LM).
+    for (let attempt = 0; attempt < 24; attempt += 1) {
+      const a = j00 * j00 + j10 * j10 + lambda;
+      const b = j00 * j01 + j10 * j11;
+      const d = j01 * j01 + j11 * j11 + lambda;
+      const g0 = j00 * sF[0] + j10 * sF[1];
+      const g1 = j01 * sF[0] + j11 * sF[1];
+      const det = a * d - b * b;
+      if (!(det > 0) || !Number.isFinite(det)) {
+        lambda = Math.max(lambda * 10, 1e-9);
+        continue;
+      }
+
+      let dx = -(d * g0 - b * g1) / det;
+      let dy = -(-b * g0 + a * g1) / det;
+      const maxDx = 0.35;
+      const maxDy = 2;
+      const limit = Math.max(Math.abs(dx) / maxDx, Math.abs(dy) / maxDy, 1);
+      dx /= limit;
+      dy /= limit;
+
+      const nx = clampX(x + dx);
+      const ny = clampY(y + dy);
+      if (nx === x && ny === y) {
+        lambda = Math.max(lambda * 10, 1e-9);
+        continue;
+      }
+
+      const nf = evalAt(nx, ny);
+      if (nf) {
+        const nextMerit = meritFrom(nf);
+        if (nextMerit < currentMerit) {
+          x = nx;
+          y = ny;
+          f = nf;
+          lambda = Math.max(lambda * 0.25, 1e-12);
+          moved = true;
+          if (nextMerit < bestMerit) {
+            bestMerit = nextMerit;
+            best = { x, y, f };
+          }
+          break;
+        }
+      }
+      lambda = Math.max(lambda * 10, 1e-9);
+      if (lambda > 1e12) break;
+    }
+
+    if (!moved) break;
+  }
+
+  if (isConverged(best.f)) {
+    return { w2: toW(best.x), dh: Math.exp(best.y), f: best.f, iterations };
+  }
+  return null;
+}
+
+/** Returns true when a solved march is physically meaningful. */
+function isPhysicalSolution(
+  w2: number,
+  dh: number,
+  core: SimulationCore,
+): boolean {
+  const first = core.states[0];
+  const last = core.states[core.states.length - 1];
+  if (!(w2 > first.wAir)) return false;
+  if (!(last.waterTemp > first.waterTemp)) return false;
+  if (!(dh > 0)) return false;
+  for (const state of core.states) {
+    // Air always picks up moisture and the water always warms as the air
+    // moves from the cold end to the hot end.
+    if (!(state.dw > 0) || !(state.dT < 0)) return false;
+  }
+  for (const interval of core.intervals) {
+    if (!(interval.driving > 0) || !(interval.j > 0)) return false;
+  }
+  return true;
+}
+
 /**
  * Solves the 2×2 system for the air outlet humidity ratio W₂ and the enthalpy
  * increment Δh such that the march finishes at the hot water temperature and
  * the outlet humidity ratio matches the value used in the water-flow balance.
+ *
+ * Tries the user's guesses first, then an energy-balance estimate and finally
+ * a grid of starting points, so the result does not depend on how good the
+ * initial guesses are. Only physically meaningful roots are accepted: roots
+ * with condensation (Δw < 0) or with the water heating up along the tower are
+ * algebraic artifacts of the coarse marching scheme.
  */
 function solveSystem(inputs: TowerInputs): {
   w2: number;
@@ -335,117 +596,162 @@ function solveSystem(inputs: TowerInputs): {
   const pv1 = (inputs.airRelHumidity / 100) * saturationPressurePa(inputs.airDryBulb);
   const w1 = humidityRatio(pv1, pressure);
   const wSatHot = humidityRatio(saturationPressurePa(inputs.waterHot), pressure);
+  const airMassFlow = inletAirMassFlow(inputs);
+  const ratio = inputs.waterFlow / airMassFlow;
+  const steps = Math.round(inputs.steps);
+  // W₂ cannot exceed saturation at the hot water nor the water-flow balance.
+  const wMax = Math.min(wSatHot, w1 + ratio);
+  const rangeW = wMax - w1;
+  const scaleT = Math.max(1, Math.abs(inputs.waterHot - inputs.waterCold));
+  const scaleW = Math.max(rangeW, 1e-3);
 
-  let w2 = Math.min(Math.max(inputs.w2, w1 + 1e-6), wSatHot - 1e-6);
-  let dh = Math.max(inputs.dh, 1e-3);
-  let f = residual(inputs, w2, dh);
+  const ctx: SolveContext = {
+    w1,
+    wSatHot,
+    wMax,
+    rangeW,
+    scaleT,
+    scaleW,
+    tolT: 1e-10 * Math.max(1, scaleT / 10),
+    tolW: 1e-12,
+    ratio,
+    steps,
+  };
+
+  const clampW = (w: number) =>
+    Math.min(
+      w1 + rangeW * (1 - 1e-7),
+      Math.max(w1 + rangeW * 1e-7, w),
+    );
+  const clampDh = (dh: number) => Math.min(DH_MAX, Math.max(DH_MIN, dh));
+
+  const deltaT = inputs.waterHot - inputs.waterCold;
+  const qPerAir = CP_WATER * ratio * deltaT;
+  const dhEst = qPerAir / Math.max(1, steps);
+  const w2Est = w1 + Math.min(rangeW * 0.9, Math.max(rangeW * 0.05, qPerAir / 2600));
+
+  const seeds: Array<[number, number]> = [
+    [clampW(inputs.w2), clampDh(inputs.dh)],
+    [clampW(w2Est), clampDh(dhEst)],
+  ];
+
+  // Deterministic grid of extra starts, only used if the first two fail.
+  const wFractions = [0.05, 0.2, 0.4, 0.65, 0.9];
+  const dhFactors = [0.15, 0.5, 1, 2.5, 8];
+  for (const wf of wFractions) {
+    for (const df of dhFactors) {
+      seeds.push([clampW(w1 + wf * rangeW), clampDh(dhEst * df)]);
+    }
+  }
+  // Very small Δh can be needed for towers with a huge air flow.
+  seeds.push([clampW(w1 + 0.001 * rangeW), clampDh(1e-3)]);
+  seeds.push([clampW(w1 + 0.3 * rangeW), clampDh(dhEst / 50)]);
+
   let iterations = 0;
-
-  for (; iterations < 80; iterations += 1) {
-    const norm = Math.max(Math.abs(f[0]), Math.abs(f[1]));
-    if (norm < 1e-10) return { w2, dh, iterations };
-
-    const epsW = 1e-7 * Math.max(1, Math.abs(w2));
-    const epsH = 1e-6 * Math.max(1, Math.abs(dh));
-    const fw = residual(inputs, w2 + epsW, dh);
-    const fh = residual(inputs, w2, dh + epsH);
-
-    const a = (fw[0] - f[0]) / epsW;
-    const b = (fh[0] - f[0]) / epsH;
-    const c = (fw[1] - f[1]) / epsW;
-    const d = (fh[1] - f[1]) / epsH;
-    const det = a * d - b * c;
-
-    if (!Number.isFinite(det) || Math.abs(det) < 1e-18) {
-      throw new Error(
-        'El solver no pudo resolver el sistema (Jacobiano singular). Ajusta los valores iniciales de W₂ y Δh.',
-      );
-    }
-
-    const stepW = (f[0] * d - f[1] * b) / det;
-    const stepH = (a * f[1] - c * f[0]) / det;
-
-    let accepted: { w2: number; dh: number; f: [number, number] } | null = null;
-    let best: { w2: number; dh: number; f: [number, number] } | null = null;
-    let bestNorm = Number.POSITIVE_INFINITY;
-    let lambda = 1;
-
-    for (let k = 0; k < 18; k += 1) {
-      const candidateW = w2 - lambda * stepW;
-      const candidateH = dh - lambda * stepH;
-
-      if (
-        candidateW > w1 + 1e-9 &&
-        candidateW < wSatHot - 1e-9 &&
-        candidateH > 1e-6 &&
-        candidateH < 100
-      ) {
-        try {
-          const candidateF = residual(inputs, candidateW, candidateH);
-          const candidateNorm = Math.max(
-            Math.abs(candidateF[0]),
-            Math.abs(candidateF[1]),
-          );
-
-          if (Number.isFinite(candidateNorm) && candidateNorm < bestNorm) {
-            bestNorm = candidateNorm;
-            best = { w2: candidateW, dh: candidateH, f: candidateF };
-          }
-          if (Number.isFinite(candidateNorm) && candidateNorm < norm) {
-            accepted = { w2: candidateW, dh: candidateH, f: candidateF };
-            break;
-          }
-        } catch {
-          // The candidate left the physical domain; try a shorter step.
+  for (const [w2, dh] of seeds) {
+    const solved = optimizeFrom(inputs, ctx, w2, dh, 90);
+    iterations += solved?.iterations ?? 0;
+    if (solved) {
+      try {
+        const core = simulateCore(inputs, solved.w2, solved.dh);
+        if (isPhysicalSolution(solved.w2, solved.dh, core)) {
+          return { w2: solved.w2, dh: solved.dh, iterations };
         }
+      } catch {
+        // Not physical: try the next starting point.
       }
-
-      lambda *= 0.5;
     }
-
-    const next = accepted ?? best;
-    if (!next) {
-      throw new Error(
-        'El solver no pudo avanzar. Revisa los datos de entrada y los valores iniciales.',
-      );
-    }
-
-    w2 = next.w2;
-    dh = next.dh;
-    f = next.f;
   }
 
-  const norm = Math.max(Math.abs(f[0]), Math.abs(f[1]));
   throw new Error(
-    `El solver no convergió (residuo ${norm.toExponential(2)}). Ajusta W₂ y Δh iniciales o los datos del problema.`,
+    'No se encontró una solución física para este ejercicio con los datos indicados. ' +
+      'Comprueba que el caudal de aire sea suficiente para enfriar el agua hasta Ts ' +
+      '(por encima del bulbo húmedo del aire de entrada), que L/G no sea demasiado grande ' +
+      'ni demasiado pequeño y que Ts supere el punto de rocío del aire.',
   );
 }
 
 /** Solves the design case and returns the corrected scenario. */
 export function solveDesign(inputs: TowerInputs): ScenarioResult {
-  const solved = solveSystem(inputs);
-  const core = simulateCore(inputs, solved.w2, solved.dh);
-  return summarize(
-    'corrected',
-    'Corregido',
-    'Solver 2×2 · 14 intervalos',
-    inputs,
-    solved.w2,
-    solved.dh,
-    core,
-    core.intervals,
-    0,
-    true,
-    solved.iterations,
-  );
+  // A very coarse user grid can make the explicit march overshoot the
+  // saturation curve even when the tower itself is solvable. In that case the
+  // corrected column refines the grid internally; the workbook case (N = 14)
+  // is solved directly and keeps its exact reference values.
+  const maxSteps = 240;
+  let effective = inputs;
+  let lastError: unknown = null;
+  for (;;) {
+    try {
+      const solved = solveSystem(effective);
+      const core = simulateCore(effective, solved.w2, solved.dh);
+      const refined = effective.steps !== inputs.steps;
+      return summarize(
+        'corrected',
+        'Corregido',
+        refined
+          ? `Solver 2×2 · ${Math.round(effective.steps)} intervalos (malla refinada)`
+          : `Solver 2×2 · ${Math.round(effective.steps)} intervalos`,
+        inputs,
+        solved.w2,
+        solved.dh,
+        core,
+        core.intervals,
+        0,
+        true,
+        solved.iterations,
+      );
+    } catch (cause) {
+      lastError = cause;
+      const nextSteps = Math.min(maxSteps, Math.round(effective.steps) * 2);
+      if (nextSteps <= effective.steps || effective.steps >= maxSteps) {
+        throw lastError;
+      }
+      effective = { ...inputs, steps: nextSteps };
+    }
+  }
 }
 
-/** Runs the three scenarios shown in the interface. */
+function messageOf(cause: unknown): string {
+  return cause instanceof Error
+    ? cause.message
+    : 'No se pudo calcular este escenario con los datos indicados.';
+}
+
+/**
+ * Runs the three scenarios shown in the interface.
+ *
+ * The corrected column is solved first. The literal and diagnostic columns
+ * reproduce the workbook's fixed assumptions, which may lie outside the
+ * physical domain for some inputs (bad guesses, huge steps); in that case they
+ * are returned as null with an explanation instead of blocking the result.
+ */
 export function calculateAll(inputs: TowerInputs): CalculationBundle {
+  const corrected = solveDesign(inputs);
+
+  let literal: ScenarioResult | null = null;
+  let literalError: string | null = null;
+  try {
+    literal = buildLiteral(inputs, false);
+  } catch (cause) {
+    literalError =
+      `${messageOf(cause)} La columna Excel usa los N, W₂ y Δh escritos en el ` +
+      'formulario; comprueba que coincidan con los de tu hoja.';
+  }
+
+  let intermediate: ScenarioResult | null = null;
+  let intermediateError: string | null = null;
+  try {
+    intermediate = buildLiteral(inputs, true);
+  } catch (cause) {
+    intermediateError = messageOf(cause);
+  }
+
   return {
-    literal: buildLiteral(inputs, false),
-    intermediate: buildLiteral(inputs, true),
-    corrected: solveDesign(inputs),
+    literal,
+    intermediate,
+    corrected,
+    literalError,
+    intermediateError,
   };
 }
 
@@ -464,12 +770,22 @@ export function validateInputs(inputs: TowerInputs): string[] {
     errors.push(
       'La temperatura de entrada del agua (Ti) debe ser mayor que la de salida (Ts).',
     );
+  } else if (inputs.waterCold < 0 || inputs.waterHot > 100) {
+    errors.push('Las temperaturas del agua deben estar entre 0 y 100 °C.');
   }
-  if (!finite(inputs.airFlow) || inputs.airFlow <= 0) {
+  if (inputs.airFlowMode === 'mass') {
+    if (!finite(inputs.airMassFlow) || inputs.airMassFlow <= 0) {
+      errors.push('El caudal másico de aire debe ser mayor que cero.');
+    }
+  } else if (!finite(inputs.airFlow) || inputs.airFlow <= 0) {
     errors.push('El caudal volumétrico de aire debe ser mayor que cero.');
   }
   if (!finite(inputs.airDryBulb)) {
     errors.push('La temperatura de bulbo seco del aire no es válida.');
+  } else if (inputs.airDryBulb < -30 || inputs.airDryBulb > 100) {
+    errors.push(
+      'La temperatura de bulbo seco del aire debe estar entre −30 y 100 °C.',
+    );
   }
   if (
     !finite(inputs.airRelHumidity) ||
@@ -505,31 +821,61 @@ export function validateInputs(inputs: TowerInputs): string[] {
       errors.push(
         'La presión de vapor del aire supera la presión total. Revisa la humedad o la presión.',
       );
-    } else {
-      const w1 = humidityRatio(pv1, inputs.pressure);
-      const wSatCold = humidityRatio(
-        saturationPressurePa(inputs.waterCold),
-        inputs.pressure,
+    }
+    if (
+      saturationPressurePa(inputs.waterCold) >= inputs.pressure ||
+      saturationPressurePa(inputs.waterHot) >= inputs.pressure
+    ) {
+      errors.push(
+        'La presión total es demasiado baja para la temperatura del agua: el agua herviría a esa presión.',
       );
-      const wSatHot = humidityRatio(
-        saturationPressurePa(inputs.waterHot),
-        inputs.pressure,
-      );
+    }
 
-      if (wSatCold <= w1) {
+    if (errors.length === 0) {
+      const w1 = humidityRatio(pv1, inputs.pressure);
+      const twb = wetBulbC(inputs.airDryBulb, w1, inputs.pressure);
+      if (!Number.isFinite(twb)) {
         errors.push(
-          'El agua fría está por debajo del punto de rocío del aire de entrada: no existe fuerza impulsora.',
+          'No se pudo calcular el bulbo húmedo del aire de entrada. Revisa sus condiciones.',
+        );
+      } else if (inputs.waterCold <= twb) {
+        errors.push(
+          `La temperatura de salida del agua (Ts = ${inputs.waterCold.toFixed(
+            1,
+          )} °C) debe ser mayor que la temperatura de bulbo húmedo del aire de entrada (${twb.toFixed(
+            1,
+          )} °C): la torre no puede enfriar el agua por debajo de ese límite.`,
         );
       }
-      if (inputs.w2 <= w1) {
-        errors.push(
-          'La humedad específica de salida W₂ debe ser mayor que la del aire de entrada.',
+
+      if (errors.length === 0) {
+        const airMassFlow = inletAirMassFlow(inputs);
+        const ratio = inputs.waterFlow / airMassFlow;
+        const h1 = moistAirEnthalpy(inputs.airDryBulb, w1);
+        const wSatHot = humidityRatio(
+          saturationPressurePa(inputs.waterHot),
+          inputs.pressure,
         );
-      }
-      if (inputs.w2 >= wSatHot) {
-        errors.push(
-          'La humedad específica de salida W₂ debe ser menor que la de saturación a la temperatura del agua caliente.',
-        );
+        const hSatHot = moistAirEnthalpy(inputs.waterHot, wSatHot);
+        // Even without evaporation, the air cannot carry more enthalpy than
+        // saturated air at the hot-water temperature.
+        const qPerAir = ratio * CP_WATER * (inputs.waterHot - inputs.waterCold);
+        if (qPerAir >= hSatHot - h1) {
+          const minimumFlow =
+            (inputs.waterFlow *
+              CP_WATER *
+              (inputs.waterHot - inputs.waterCold)) /
+            Math.max(hSatHot - h1, 1e-9);
+          errors.push(
+            `Con el caudal de aire indicado no es posible enfriar el agua de ${inputs.waterHot.toFixed(
+              1,
+            )} a ${inputs.waterCold.toFixed(
+              1,
+            )} °C: el aire se saturaría antes de evacuar ese calor. Aumenta el caudal de aire (hacen falta al menos ~${minimumFlow.toFixed(
+              2,
+            )} kg/s de aire seco) o reduce el salto térmico del agua.`,
+          );
+        }
       }
     }
   }

@@ -381,6 +381,10 @@ button {
   box-shadow: 0 0 0 3px rgba(11, 122, 117, 0.14);
 }
 
+.field__input::placeholder {
+  color: #9fb0ad;
+}
+
 .field__unit {
   position: absolute;
   right: 10px;
@@ -434,6 +438,16 @@ button {
   color: #7a1a12;
 }
 
+.alert--warning {
+  border-color: #f0d9ad;
+  background: var(--amber-soft);
+  color: #7a4a0a;
+}
+
+.alert--warning .alert__icon {
+  color: var(--amber);
+}
+
 .alert__icon {
   flex: none;
   width: 20px;
@@ -455,6 +469,57 @@ button {
 
 .alert p {
   font-size: 13.5px;
+}
+
+/* ---------- Empty state ---------- */
+
+.empty-state {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  padding: 54px 28px;
+  text-align: center;
+}
+
+.empty-state__icon {
+  display: grid;
+  place-items: center;
+  width: 64px;
+  height: 64px;
+  margin-bottom: 4px;
+  border-radius: 50%;
+  background: var(--accent-soft);
+  color: var(--accent-dark);
+}
+
+.empty-state__glyph {
+  width: 30px;
+  height: 30px;
+}
+
+.empty-state h2 {
+  font-size: 20px;
+  letter-spacing: -0.015em;
+}
+
+.empty-state p {
+  max-width: 540px;
+  color: var(--muted);
+  font-size: 14px;
+}
+
+.empty-state .empty-state__missing {
+  padding: 7px 14px;
+  border: 1px dashed var(--line-strong);
+  border-radius: 999px;
+  background: var(--surface-soft);
+  color: var(--ink-soft);
+  font-size: 12.5px;
+}
+
+.empty-state .button {
+  margin-top: 6px;
 }
 
 /* ---------- Scenario cards ---------- */
@@ -582,6 +647,29 @@ button {
 .scenario__status--ok {
   background: var(--ok-soft);
   color: var(--ok);
+}
+
+.scenario__empty {
+  display: flex;
+  gap: 10px;
+  margin-top: 18px;
+  padding: 14px;
+  border-radius: 10px;
+  border: 1px dashed var(--line-strong);
+  background: rgba(255, 255, 255, 0.55);
+  color: var(--ink-soft);
+  font-size: 13px;
+}
+
+.scenario__empty strong {
+  display: block;
+  margin-bottom: 4px;
+  color: var(--ink);
+}
+
+.scenario__empty p {
+  margin: 0;
+  line-height: 1.5;
 }
 
 .status-icon {

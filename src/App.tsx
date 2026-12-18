@@ -1,12 +1,21 @@
 import { useMemo, useState } from 'react';
 import {
-  DEFAULT_INPUTS,
+  EXCEL_INPUTS,
   calculateAll,
   validateInputs,
+  type AirFlowMode,
   type CalculationBundle,
   type ScenarioResult,
   type TowerInputs,
 } from './thermo/incremental';
+import {
+  EMPTY_DRAFT,
+  convertAirFlowDraft,
+  draftFromInputs,
+  resolveDraft,
+  type InputDraft,
+  type NumericDraftKey,
+} from './lib/form';
 import { fmt, fmtInt, fmtPct } from './lib/format';
 import { downloadCsv, intervalsToRows, statesToRows } from './lib/csv';
 import { BarChart, LineChart } from './components/charts';
@@ -38,15 +47,23 @@ const COLORS = {
   sat: '#7c3aed',
 };
 
+function show(value: number | null, digits = 1): string {
+  return value === null ? '—' : fmt(value, digits);
+}
+
 export default function App() {
-  const [inputs, setInputs] = useState<TowerInputs>(DEFAULT_INPUTS);
+  const [draft, setDraft] = useState<InputDraft>(EMPTY_DRAFT);
   const [scenarioTab, setScenarioTab] = useState<ScenarioTab>('corrected');
   const [detailTab, setDetailTab] = useState<DetailTab>('estados');
 
-  const errors = useMemo(() => validateInputs(inputs), [inputs]);
+  const { inputs, missing } = useMemo(() => resolveDraft(draft), [draft]);
+  const errors = useMemo(
+    () => (inputs ? validateInputs(inputs) : []),
+    [inputs],
+  );
 
   const calculation = useMemo(() => {
-    if (errors.length > 0) {
+    if (!inputs || errors.length > 0) {
       return { bundle: null as CalculationBundle | null, error: null as string | null };
     }
     try {
@@ -65,15 +82,37 @@ export default function App() {
     ? bundle[scenarioTab]
     : null;
 
-  const update = <K extends keyof TowerInputs>(key: K, value: TowerInputs[K]) => {
-    setInputs((current) => ({ ...current, [key]: value }));
+  const update = (key: NumericDraftKey, value: number | null) => {
+    setDraft((current) => ({ ...current, [key]: value }));
+  };
+
+  /**
+   * Switches the air flow input between volumetric and mass while converting
+   * the current value with the inlet specific volume, so the dry-air mass flow
+   * (and therefore the result) stays the same.
+   */
+  const changeAirFlowMode = (mode: AirFlowMode) => {
+    setDraft((current) => convertAirFlowDraft(current, mode));
+  };
+
+  const clearForm = () => {
+    setDraft({ ...EMPTY_DRAFT });
+    setScenarioTab('corrected');
+    setDetailTab('estados');
   };
 
   const reset = () => {
     if (document.activeElement instanceof HTMLElement) {
       document.activeElement.blur();
     }
-    setInputs(DEFAULT_INPUTS);
+    clearForm();
+  };
+
+  const loadExample = () => {
+    if (document.activeElement instanceof HTMLElement) {
+      document.activeElement.blur();
+    }
+    setDraft(draftFromInputs(EXCEL_INPUTS));
     setScenarioTab('corrected');
     setDetailTab('estados');
   };
@@ -116,21 +155,21 @@ export default function App() {
           <div>
             <span>Caso actual · agua</span>
             <strong>
-              {fmt(inputs.waterFlow, 2)} kg/s · {fmt(inputs.waterHot, 1)} →{' '}
-              {fmt(inputs.waterCold, 1)} °C
+              {show(draft.waterFlow, 2)} kg/s · {show(draft.waterHot)} →{' '}
+              {show(draft.waterCold)} °C
             </strong>
           </div>
           <div>
             <span>Caso actual · aire</span>
             <strong>
-              {fmt(inputs.airDryBulb, 1)} °C · {fmt(inputs.airRelHumidity, 1)} % ·{' '}
-              {fmt(inputs.pressure / 1000, 1)} kPa
+              {show(draft.airDryBulb)} °C · {show(draft.airRelHumidity)} % ·{' '}
+              {draft.pressure === null ? '—' : fmt(draft.pressure / 1000, 1)} kPa
             </strong>
           </div>
         </div>
       </section>
 
-      {errors.length > 0 ? (
+      {errors.length > 0 && inputs ? (
         <div className="alert alert--danger" role="alert">
           <AlertIcon className="alert__icon" />
           <div>
@@ -148,7 +187,7 @@ export default function App() {
         <div className="alert alert--danger" role="alert">
           <AlertIcon className="alert__icon" />
           <div>
-            <strong>El cálculo no convergió</strong>
+            <strong>No se pudo resolver el ejercicio con estos datos</strong>
             <p>{fatalError}</p>
           </div>
         </div>
@@ -166,7 +205,7 @@ export default function App() {
               <NumberField
                 label="Caudal de agua"
                 hint="L"
-                value={inputs.waterFlow}
+                value={draft.waterFlow}
                 onChange={(value) => update('waterFlow', value)}
                 unit="kg/s"
                 min={0}
@@ -175,14 +214,14 @@ export default function App() {
                 <NumberField
                   label="Entrada"
                   hint="Ti"
-                  value={inputs.waterHot}
+                  value={draft.waterHot}
                   onChange={(value) => update('waterHot', value)}
                   unit="°C"
                 />
                 <NumberField
                   label="Salida"
                   hint="Ts"
-                  value={inputs.waterCold}
+                  value={draft.waterCold}
                   onChange={(value) => update('waterCold', value)}
                   unit="°C"
                 />
@@ -190,26 +229,54 @@ export default function App() {
             </FieldGroup>
 
             <FieldGroup title="Aire">
-              <NumberField
-                label="Caudal volumétrico"
-                hint="V̇"
-                value={inputs.airFlow}
-                onChange={(value) => update('airFlow', value)}
-                unit="m³/s"
-                min={0}
-              />
+              <div className="field">
+                <span className="field__label">
+                  Caudal de aire
+                  <span className="field__hint">entrada</span>
+                </span>
+                <Tabs<AirFlowMode>
+                  size="sm"
+                  value={draft.airFlowMode}
+                  options={[
+                    { value: 'volumetric', label: 'Volumétrico' },
+                    { value: 'mass', label: 'Másico' },
+                  ]}
+                  onChange={changeAirFlowMode}
+                />
+              </div>
+              {draft.airFlowMode === 'mass' ? (
+                <NumberField
+                  key="mass"
+                  label="Caudal másico"
+                  hint="G"
+                  value={draft.airMassFlow}
+                  onChange={(value) => update('airMassFlow', value)}
+                  unit="kg/s"
+                  min={0}
+                />
+              ) : (
+                <NumberField
+                  key="volumetric"
+                  label="Caudal volumétrico"
+                  hint="V̇"
+                  value={draft.airFlow}
+                  onChange={(value) => update('airFlow', value)}
+                  unit="m³/s"
+                  min={0}
+                />
+              )}
               <div className="field-row">
                 <NumberField
                   label="Bulbo seco"
                   hint="Tbs"
-                  value={inputs.airDryBulb}
+                  value={draft.airDryBulb}
                   onChange={(value) => update('airDryBulb', value)}
                   unit="°C"
                 />
                 <NumberField
                   label="Humedad relativa"
                   hint="HR"
-                  value={inputs.airRelHumidity}
+                  value={draft.airRelHumidity}
                   onChange={(value) => update('airRelHumidity', value)}
                   unit="%"
                   min={0}
@@ -219,7 +286,7 @@ export default function App() {
               <NumberField
                 label="Presión total"
                 hint="P"
-                value={inputs.pressure}
+                value={draft.pressure}
                 onChange={(value) => update('pressure', value)}
                 unit="Pa"
                 min={0}
@@ -230,8 +297,11 @@ export default function App() {
               <NumberField
                 label="Incrementos"
                 hint="N"
-                value={inputs.steps}
-                onChange={(value) => update('steps', Math.round(value))}
+                value={draft.steps}
+                onChange={(value) =>
+                  update('steps', value === null ? null : Math.round(value))
+                }
+                placeholder="14"
                 step={1}
                 min={2}
                 max={60}
@@ -239,44 +309,53 @@ export default function App() {
 
               <div className="field-row">
                 <NumberField
-                  label="W₂ supuesta"
-                  hint="inicial"
-                  value={inputs.w2}
+                  label="W₂ de tu Excel"
+                  hint="opcional"
+                  value={draft.w2}
                   onChange={(value) => update('w2', value)}
+                  placeholder="0.024"
                   step={0.0001}
                 />
                 <NumberField
-                  label="Δh supuesto"
-                  hint="inicial"
-                  value={inputs.dh}
+                  label="Δh de tu Excel"
+                  hint="opcional"
+                  value={draft.dh}
                   onChange={(value) => update('dh', value)}
+                  placeholder="3.1"
                   step={0.01}
                   unit="kJ/kg"
                 />
               </div>
               <p className="field-note">
                 <InfoIcon className="note-icon" />
-                W₂ y Δh solo son el punto de partida del solver; la columna
-                corregida los ajusta automáticamente.
+                Para reproducir tu hoja, escribe los mismos N, W₂ y Δh que
+                aparecen en tu Excel (en el curso: 14, 0.024 y 3.1). Si los dejas
+                vacíos se usan esos valores de referencia; la columna corregida
+                calcula W₂ y Δh automáticamente.
               </p>
             </FieldGroup>
           </div>
         </aside>
 
         <main className="content">
-          {bundle ? (
+          {bundle && inputs ? (
             <>
               <section className="results">
                 <ScenarioCard
                   result={bundle.literal}
+                  error={bundle.literalError}
                   tone="literal"
-                  caption="13 de 14 intervalos, igual que la hoja"
-                  onExport={() => exportScenario(bundle.literal)}
+                  caption={`${inputs.steps - 1} de ${inputs.steps} intervalos, igual que la hoja`}
+                  onExport={() => bundle.literal && exportScenario(bundle.literal)}
                 />
                 <ScenarioCard
                   result={bundle.corrected}
                   tone="corrected"
-                  caption={`Solver 2×2 · ${fmtInt(bundle.corrected.iterations)} iteraciones`}
+                  caption={`Solver 2×2 · ${fmtInt(bundle.corrected.iterations)} iteraciones${
+                    bundle.corrected.intervals.length !== Math.round(inputs.steps)
+                      ? ` · malla refinada a ${bundle.corrected.intervals.length}`
+                      : ''
+                  }`}
                   onExport={() => exportScenario(bundle.corrected)}
                 />
               </section>
@@ -290,13 +369,27 @@ export default function App() {
                 <div className="callout">
                   <InfoIcon className="callout__icon" />
                   <p>
-                    <strong>¿Por qué cambia el resultado?</strong> La hoja etiqueta 14
-                    intervalos pero suma solo 13 (filas 32–44) y calcula el calor con
-                    la entalpía del estado 2 en adelante. La columna corregida usa los
-                    14 intervalos y resuelve <em>W₂</em> y <em>Δh</em> para cerrar el
-                    balance. Con los 14 intervalos y las suposiciones originales se
-                    obtiene NTU = {fmt(bundle.intermediate.ntu, 4)} y Q ={' '}
-                    {fmt(bundle.intermediate.qAir, 2)} kW.
+                    <strong>¿Por qué cambia el resultado?</strong> La columna Excel
+                    suma solo {inputs.steps - 1} de {inputs.steps} intervalos y calcula
+                    el calor con la entalpía del estado 2 en adelante. La columna
+                    corregida usa todos los intervalos y resuelve <em>W₂</em> y{' '}
+                    <em>Δh</em> para cerrar el balance.
+                    {bundle.intermediate ? (
+                      <>
+                        {' '}
+                        Con los {bundle.intermediate.intervalsUsed.length} intervalos y
+                        las suposiciones originales se obtiene NTU ={' '}
+                        {fmt(bundle.intermediate.ntu, 4)} y Q ={' '}
+                        {fmt(bundle.intermediate.qAir, 2)} kW.
+                      </>
+                    ) : (
+                      <>
+                        {' '}
+                        Con los supuestos W₂ y Δh actuales la columna de{' '}
+                        {inputs.steps} intervalos no es física, así que solo se muestra
+                        la columna corregida.
+                      </>
+                    )}
                   </p>
                 </div>
               </section>
@@ -336,9 +429,20 @@ export default function App() {
                   ) : detailTab === 'intervalos' ? (
                     <IntervalsTable result={selected} />
                   ) : (
-                    <Charts result={selected} />
+                    <Charts result={selected} inputs={inputs} />
                   )
-                ) : null}
+                ) : (
+                  <div className="alert alert--warning" role="status">
+                    <AlertIcon className="alert__icon" />
+                    <div>
+                      <strong>Este escenario no está disponible</strong>
+                      <p>
+                        {bundle.literalError ??
+                          'No se pudo calcular este escenario con los datos indicados.'}
+                      </p>
+                    </div>
+                  </div>
+                )}
               </section>
 
               <section className="panel">
@@ -356,6 +460,15 @@ export default function App() {
                     label="Caudal másico de aire"
                     value={fmt(bundle.corrected.airMassFlow, 4)}
                     unit="kg/s"
+                  />
+                  <Metric
+                    label="Caudal volumétrico"
+                    value={fmt(
+                      bundle.corrected.airMassFlow *
+                        bundle.corrected.specificVolume,
+                      4,
+                    )}
+                    unit="m³/s"
                   />
                   <Metric
                     label="Humedad del aire"
@@ -377,7 +490,42 @@ export default function App() {
                 </div>
               </section>
             </>
-          ) : null}
+          ) : (
+            <section className="panel empty-state" aria-live="polite">
+              <span className="empty-state__icon">
+                {missing.length > 0 ? (
+                  <TowerIcon className="empty-state__glyph" />
+                ) : (
+                  <AlertIcon className="empty-state__glyph" />
+                )}
+              </span>
+              <h2>
+                {missing.length > 0
+                  ? 'Introduce los datos de la torre'
+                  : 'Sin resultados todavía'}
+              </h2>
+              {missing.length > 0 ? (
+                <>
+                  <p>
+                    Completa los datos de entrada y el cálculo se hará
+                    automáticamente. <em>N</em>, <em>W₂</em> y <em>Δh</em> son
+                    opcionales: si los dejas vacíos se usan 14 intervalos y los
+                    valores iniciales del solver.
+                  </p>
+                  <p className="empty-state__missing">
+                    Faltan: {missing.join(' · ')}
+                  </p>
+                  <button type="button" className="button" onClick={loadExample}>
+                    Cargar ejemplo
+                  </button>
+                </>
+              ) : (
+                <p>
+                  Corrige los datos indicados arriba para calcular la torre.
+                </p>
+              )}
+            </section>
+          )}
         </main>
       </div>
 
@@ -394,11 +542,13 @@ export default function App() {
 
 function ScenarioCard({
   result,
+  error,
   tone,
   caption,
   onExport,
 }: {
-  result: ScenarioResult;
+  result: ScenarioResult | null;
+  error?: string | null;
   tone: 'literal' | 'corrected';
   caption: string;
   onExport: () => void;
@@ -407,89 +557,110 @@ function ScenarioCard({
     <article className={`scenario scenario--${tone}`}>
       <header className="scenario__head">
         <div>
-          <Pill tone={tone}>{result.label}</Pill>
+          <Pill tone={tone}>{result ? result.label : tone === 'literal' ? 'Excel' : 'Corregido'}</Pill>
           <p>{caption}</p>
         </div>
-        <button
-          type="button"
-          className="button button--small"
-          onClick={onExport}
-          title="Descargar estados e intervalos en CSV"
-        >
-          <DownloadIcon className="button__icon" />
-          CSV
-        </button>
+        {result ? (
+          <button
+            type="button"
+            className="button button--small"
+            onClick={onExport}
+            title="Descargar estados e intervalos en CSV"
+          >
+            <DownloadIcon className="button__icon" />
+            CSV
+          </button>
+        ) : null}
       </header>
 
-      <div className="scenario__hero">
-        <div>
-          <span>NTU</span>
-          <strong>{fmt(result.ntu, 4)}</strong>
-        </div>
-        <div>
-          <span>Carga característica</span>
-          <strong>{fmt(result.ct, 4)}</strong>
-        </div>
-      </div>
+      {result ? (
+        <>
+          <div className="scenario__hero">
+            <div>
+              <span>NTU</span>
+              <strong>{fmt(result.ntu, 4)}</strong>
+            </div>
+            <div>
+              <span>Carga característica</span>
+              <strong>{fmt(result.ct, 4)}</strong>
+            </div>
+          </div>
 
-      <dl className="scenario__list">
-        <div>
-          <dt>Calor al aire</dt>
-          <dd>{fmt(result.qAir, 2)} kW</dd>
-        </div>
-        <div>
-          <dt>Calor del agua</dt>
-          <dd>{fmt(result.qWater, 2)} kW</dd>
-        </div>
-        <div>
-          <dt>Evaporación</dt>
-          <dd>{fmt(result.evaporation, 4)} kg/s</dd>
-        </div>
-        <div>
-          <dt>Aire a la salida</dt>
-          <dd>
-            {fmt(result.finalState.airDryBulb, 2)} °C ·{' '}
-            {fmtPct(result.finalState.airRelHumidity, 1)}
-          </dd>
-        </div>
-        <div>
-          <dt>Agua a la salida</dt>
-          <dd>{fmt(result.finalState.waterTemp, 3)} °C</dd>
-        </div>
-        <div>
-          <dt>W₂ · Δh usados</dt>
-          <dd>
-            {fmt(result.w2, 5)} · {fmt(result.dh, 4)} kJ/kg
-          </dd>
-        </div>
-        <div>
-          <dt>Intervalos sumados</dt>
-          <dd>{result.intervalsUsed.length} de {result.intervals.length}</dd>
-        </div>
-      </dl>
+          <dl className="scenario__list">
+            <div>
+              <dt>Calor al aire</dt>
+              <dd>{fmt(result.qAir, 2)} kW</dd>
+            </div>
+            <div>
+              <dt>Calor del agua</dt>
+              <dd>{fmt(result.qWater, 2)} kW</dd>
+            </div>
+            <div>
+              <dt>Evaporación</dt>
+              <dd>{fmt(result.evaporation, 4)} kg/s</dd>
+            </div>
+            <div>
+              <dt>Aire a la salida</dt>
+              <dd>
+                {fmt(result.finalState.airDryBulb, 2)} °C ·{' '}
+                {fmtPct(result.finalState.airRelHumidity, 1)}
+              </dd>
+            </div>
+            <div>
+              <dt>Agua a la salida</dt>
+              <dd>{fmt(result.finalState.waterTemp, 3)} °C</dd>
+            </div>
+            <div>
+              <dt>W₂ · Δh usados</dt>
+              <dd>
+                {fmt(result.w2, 5)} · {fmt(result.dh, 4)} kJ/kg
+              </dd>
+            </div>
+            <div>
+              <dt>Intervalos sumados</dt>
+              <dd>{result.intervalsUsed.length} de {result.intervals.length}</dd>
+            </div>
+          </dl>
 
-      <div
-        className={`scenario__status${
-          result.converged ? ' scenario__status--ok' : ''
-        }`}
-      >
-        {result.converged ? (
-          <>
-            <CheckIcon className="status-icon" />
-            Balance cerrado
-          </>
-        ) : (
-          <>
-            <AlertIcon className="status-icon" />
-            Tw final {fmt(result.residuals.waterTemp, 3)} K respecto a Ti
-          </>
-        )}
-      </div>
+          <div
+            className={`scenario__status${
+              result.converged ? ' scenario__status--ok' : ''
+            }`}
+          >
+            {result.converged ? (
+              <>
+                <CheckIcon className="status-icon" />
+                Balance cerrado
+              </>
+            ) : (
+              <>
+                <AlertIcon className="status-icon" />
+                Tw final {fmt(result.residuals.waterTemp, 3)} K respecto a Ti
+              </>
+            )}
+          </div>
+        </>
+      ) : (
+        <div className="scenario__empty">
+          <AlertIcon className="status-icon" />
+          <div>
+            <strong>No disponible con estos supuestos</strong>
+            <p>
+              {error ??
+                'La columna literal necesita que W₂ y Δh produzcan una marcha física.'}
+            </p>
+          </div>
+        </div>
+      )}
     </article>
   );
 }
 
 function ComparisonTable({ bundle }: { bundle: CalculationBundle }) {
+  const literal = bundle.literal;
+  const corrected = bundle.corrected;
+  const lit = (read: (result: ScenarioResult) => string) =>
+    literal ? read(literal) : '—';
   const rows: Array<{
     label: string;
     literal: string;
@@ -498,72 +669,72 @@ function ComparisonTable({ bundle }: { bundle: CalculationBundle }) {
   }> = [
     {
       label: 'Intervalos usados',
-      literal: `${bundle.literal.intervalsUsed.length} de ${bundle.literal.intervals.length}`,
-      corrected: `${bundle.corrected.intervalsUsed.length} de ${bundle.corrected.intervals.length}`,
+      literal: lit((r) => `${r.intervalsUsed.length} de ${r.intervals.length}`),
+      corrected: `${corrected.intervalsUsed.length} de ${corrected.intervals.length}`,
     },
     {
       label: 'W₂ (kg/kg)',
-      literal: fmt(bundle.literal.w2, 6),
-      corrected: fmt(bundle.corrected.w2, 6),
+      literal: lit((r) => fmt(r.w2, 6)),
+      corrected: fmt(corrected.w2, 6),
     },
     {
       label: 'Δh (kJ/kg)',
-      literal: fmt(bundle.literal.dh, 5),
-      corrected: fmt(bundle.corrected.dh, 5),
+      literal: lit((r) => fmt(r.dh, 5)),
+      corrected: fmt(corrected.dh, 5),
     },
     {
       label: 'NTU',
-      literal: fmt(bundle.literal.ntu, 5),
-      corrected: fmt(bundle.corrected.ntu, 5),
-      delta: fmt(bundle.corrected.ntu - bundle.literal.ntu, 5),
+      literal: lit((r) => fmt(r.ntu, 5)),
+      corrected: fmt(corrected.ntu, 5),
+      delta: literal ? fmt(corrected.ntu - literal.ntu, 5) : undefined,
     },
     {
       label: 'Carga característica CT',
-      literal: fmt(bundle.literal.ct, 5),
-      corrected: fmt(bundle.corrected.ct, 5),
-      delta: fmt(bundle.corrected.ct - bundle.literal.ct, 5),
+      literal: lit((r) => fmt(r.ct, 5)),
+      corrected: fmt(corrected.ct, 5),
+      delta: literal ? fmt(corrected.ct - literal.ct, 5) : undefined,
     },
     {
       label: 'Q aire = G·Δh (kW)',
-      literal: fmt(bundle.literal.qAir, 2),
-      corrected: fmt(bundle.corrected.qAir, 2),
-      delta: fmt(bundle.corrected.qAir - bundle.literal.qAir, 2),
+      literal: lit((r) => fmt(r.qAir, 2)),
+      corrected: fmt(corrected.qAir, 2),
+      delta: literal ? fmt(corrected.qAir - literal.qAir, 2) : undefined,
     },
     {
       label: 'Q agua = L·cpw·ΔT (kW)',
-      literal: fmt(bundle.literal.qWater, 2),
-      corrected: fmt(bundle.corrected.qWater, 2),
-      delta: fmt(bundle.corrected.qWater - bundle.literal.qWater, 2),
+      literal: lit((r) => fmt(r.qWater, 2)),
+      corrected: fmt(corrected.qWater, 2),
+      delta: literal ? fmt(corrected.qWater - literal.qWater, 2) : undefined,
     },
     {
       label: 'Evaporación (kg/s)',
-      literal: fmt(bundle.literal.evaporation, 5),
-      corrected: fmt(bundle.corrected.evaporation, 5),
+      literal: lit((r) => fmt(r.evaporation, 5)),
+      corrected: fmt(corrected.evaporation, 5),
     },
     {
       label: 'Tbs aire salida (°C)',
-      literal: fmt(bundle.literal.finalState.airDryBulb, 3),
-      corrected: fmt(bundle.corrected.finalState.airDryBulb, 3),
+      literal: lit((r) => fmt(r.finalState.airDryBulb, 3)),
+      corrected: fmt(corrected.finalState.airDryBulb, 3),
     },
     {
       label: 'HR aire salida (%)',
-      literal: fmt(bundle.literal.finalState.airRelHumidity, 2),
-      corrected: fmt(bundle.corrected.finalState.airRelHumidity, 2),
+      literal: lit((r) => fmt(r.finalState.airRelHumidity, 2)),
+      corrected: fmt(corrected.finalState.airRelHumidity, 2),
     },
     {
       label: 'Tw final (°C)',
-      literal: fmt(bundle.literal.finalState.waterTemp, 3),
-      corrected: fmt(bundle.corrected.finalState.waterTemp, 3),
+      literal: lit((r) => fmt(r.finalState.waterTemp, 3)),
+      corrected: fmt(corrected.finalState.waterTemp, 3),
     },
     {
       label: 'Residuo Tw (K)',
-      literal: fmt(bundle.literal.residuals.waterTemp, 4),
-      corrected: fmt(bundle.corrected.residuals.waterTemp, 4),
+      literal: lit((r) => fmt(r.residuals.waterTemp, 4)),
+      corrected: fmt(corrected.residuals.waterTemp, 4),
     },
     {
       label: 'Residuo W₂ (kg/kg)',
-      literal: fmt(bundle.literal.residuals.w2, 6),
-      corrected: fmt(bundle.corrected.residuals.w2, 6),
+      literal: lit((r) => fmt(r.residuals.w2, 6)),
+      corrected: fmt(corrected.residuals.w2, 6),
     },
   ];
 
@@ -686,15 +857,23 @@ function IntervalsTable({ result }: { result: ScenarioResult }) {
       </table>
       {result.intervalsUsed.length < result.intervals.length ? (
         <p className="table-note table-note--warn">
-          La hoja suma 13 intervalos: el intervalo 14 → 15 queda fuera de la suma de
-          NTU, aunque sus estados sí se calculan.
+          La hoja suma {result.intervalsUsed.length} de {result.intervals.length}{' '}
+          intervalos: el intervalo {result.intervalsUsed.length + 1} →{' '}
+          {result.intervalsUsed.length + 2} queda fuera de la suma de NTU, aunque
+          sus estados sí se calculan.
         </p>
       ) : null}
     </div>
   );
 }
 
-function Charts({ result }: { result: ScenarioResult }) {
+function Charts({
+  result,
+  inputs,
+}: {
+  result: ScenarioResult;
+  inputs: TowerInputs;
+}) {
   const statePoints = result.states.map((state) => ({
     x: state.index,
     y: state.waterTemp,
@@ -727,8 +906,16 @@ function Charts({ result }: { result: ScenarioResult }) {
           { name: 'Aire (Tbs)', color: COLORS.air, points: airPoints },
         ]}
         refLines={[
-          { y: 35, label: 'Ti = 35 °C', color: COLORS.waterHot },
-          { y: 25, label: 'Ts = 25 °C', color: COLORS.sat },
+          {
+            y: inputs.waterHot,
+            label: `Ti = ${fmt(inputs.waterHot, 1)} °C`,
+            color: COLORS.waterHot,
+          },
+          {
+            y: inputs.waterCold,
+            label: `Ts = ${fmt(inputs.waterCold, 1)} °C`,
+            color: COLORS.sat,
+          },
         ]}
       />
       <LineChart

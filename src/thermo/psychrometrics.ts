@@ -77,7 +77,9 @@ export function moistAirDensity(tC: number, w: number, totalPa: number): number 
  */
 export function wetBulbC(tC: number, w: number, totalPa: number): number {
   const pv = vaporPressureFromHumidity(w, totalPa);
-  let lo = dewPointC(pv);
+  // Dry air (W = 0) has no finite dew point; use a cold, finite bracket.
+  let lo = pv > 0 ? dewPointC(pv) : tC - 100;
+  if (!Number.isFinite(lo)) lo = tC - 100;
   let hi = tC;
 
   const residual = (tw: number): number => {

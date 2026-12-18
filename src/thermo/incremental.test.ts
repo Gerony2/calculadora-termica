@@ -4,10 +4,14 @@ import {
   EXCEL_INPUTS,
   buildLiteral,
   calculateAll,
+  inletAirMassFlow,
+  inletSpecificVolume,
   solveDesign,
   validateInputs,
+  type TowerInputs,
 } from './incremental';
 import {
+  CP_WATER,
   dewPointC,
   humidityRatio,
   moistAirDensity,
@@ -22,6 +26,22 @@ function close(actual: number, expected: number, rel = 1e-9): void {
     Math.abs(actual - expected),
     `esperado ${expected}, obtenido ${actual}`,
   ).toBeLessThanOrEqual(rel * Math.max(1, Math.abs(expected)));
+}
+
+function expectPhysical(result: ReturnType<typeof solveDesign>): void {
+  expect(result.converged).toBe(true);
+  expect(Math.abs(result.residuals.waterTemp)).toBeLessThan(1e-6);
+  expect(Math.abs(result.residuals.w2)).toBeLessThan(1e-8);
+  expect(Number.isFinite(result.ntu)).toBe(true);
+  expect(result.ntu).toBeGreaterThan(0);
+  for (const state of result.states) {
+    expect(state.dw).toBeGreaterThan(0);
+    expect(state.dT).toBeLessThan(0);
+  }
+  for (const interval of result.intervals) {
+    expect(interval.driving).toBeGreaterThan(0);
+    expect(interval.j).toBeGreaterThan(0);
+  }
 }
 
 describe('psicrometría del Excel', () => {
@@ -117,9 +137,11 @@ describe('método incremental · ejemplo MEC 3338', () => {
 
   it('entrega los tres escenarios de la interfaz', () => {
     const bundle = calculateAll(EXCEL_INPUTS);
-    expect(bundle.literal.kind).toBe('literal');
-    expect(bundle.literal.label).toBe('Excel');
-    expect(bundle.intermediate.intervalsUsed).toHaveLength(14);
+    expect(bundle.literal).not.toBeNull();
+    expect(bundle.intermediate).not.toBeNull();
+    expect(bundle.literal!.kind).toBe('literal');
+    expect(bundle.literal!.label).toBe('Excel');
+    expect(bundle.intermediate!.intervalsUsed).toHaveLength(14);
     expect(bundle.corrected.kind).toBe('corrected');
   });
 
@@ -143,8 +165,8 @@ describe('método incremental · ejemplo MEC 3338', () => {
   });
 });
 
-describe('estado inicial de la aplicación', () => {
-  it('arranca con el ejemplo del Excel a 65 000 Pa', () => {
+describe('caso de referencia del Excel', () => {
+  it('define el ejemplo del curso a 65 000 Pa', () => {
     expect(DEFAULT_INPUTS).toEqual(EXCEL_INPUTS);
     expect(DEFAULT_INPUTS.pressure).toBe(65000);
     expect(validateInputs(DEFAULT_INPUTS)).toEqual([]);
@@ -153,11 +175,251 @@ describe('estado inicial de la aplicación', () => {
   it('reproduce el ejemplo del Excel sin errores', () => {
     const bundle = calculateAll(DEFAULT_INPUTS);
 
-    expect(bundle.literal.states).toHaveLength(15);
-    expect(bundle.literal.label).toBe('Excel');
-    close(bundle.literal.ntu, 0.5144471683879484);
+    expect(bundle.literal).not.toBeNull();
+    expect(bundle.literal!.states).toHaveLength(15);
+    expect(bundle.literal!.label).toBe('Excel');
+    close(bundle.literal!.ntu, 0.5144471683879484);
     close(bundle.corrected.finalState.waterTemp, 35);
     close(bundle.corrected.ntu, 0.547084924287, 1e-8);
+  });
+});
+
+describe('entrada de aire volumétrica o másica', () => {
+  it('da el mismo resultado con el caudal másico equivalente', () => {
+    const volumetric = calculateAll(EXCEL_INPUTS);
+    const mass = calculateAll({ ...EXCEL_INPUTS, airFlowMode: 'mass' });
+    const volLiteral = volumetric.literal!;
+    const massLiteral = mass.literal!;
+
+    close(volLiteral.airMassFlow, EXCEL_INPUTS.airMassFlow);
+    close(massLiteral.airMassFlow, EXCEL_INPUTS.airMassFlow);
+    expect(massLiteral.states).toEqual(volLiteral.states);
+    expect(mass.corrected.states).toEqual(volumetric.corrected.states);
+    close(massLiteral.ntu, volLiteral.ntu, 1e-12);
+    close(massLiteral.ct, volLiteral.ct, 1e-12);
+    close(massLiteral.qAir, volLiteral.qAir, 1e-12);
+    close(mass.corrected.ntu, volumetric.corrected.ntu, 1e-12);
+    close(mass.corrected.ct, volumetric.corrected.ct, 1e-12);
+    close(mass.corrected.qAir, volumetric.corrected.qAir, 1e-12);
+    close(mass.corrected.w2, volumetric.corrected.w2, 1e-12);
+    close(mass.corrected.dh, volumetric.corrected.dh, 1e-12);
+  });
+
+  it('relaciona ambos caudales con el volumen específico de entrada', () => {
+    const v = inletSpecificVolume(EXCEL_INPUTS);
+    close(v, 1.304518958871404);
+    close(inletAirMassFlow(EXCEL_INPUTS), 8.7 / v);
+    close(
+      inletAirMassFlow({ ...EXCEL_INPUTS, airFlowMode: 'mass' }),
+      EXCEL_INPUTS.airMassFlow,
+    );
+  });
+
+  it('rechaza un caudal másico no positivo', () => {
+    const errors = validateInputs({
+      ...EXCEL_INPUTS,
+      airFlowMode: 'mass',
+      airMassFlow: 0,
+    });
+    expect(errors.join(' ')).toContain('caudal másico');
+  });
+});
+
+describe('robustez del solver para otros ejercicios', () => {
+  it('resuelve casos típicos con distintas presiones y condiciones', () => {
+    const cases: TowerInputs[] = [
+      {
+        ...EXCEL_INPUTS,
+        pressure: 101325,
+        airDryBulb: 30,
+        airRelHumidity: 60,
+        waterHot: 37,
+        waterCold: 29,
+        waterFlow: 12,
+        airFlowMode: 'mass',
+        airMassFlow: 10,
+      },
+      {
+        ...EXCEL_INPUTS,
+        pressure: 60000,
+        airDryBulb: 20,
+        airRelHumidity: 20,
+        waterHot: 55,
+        waterCold: 35,
+        waterFlow: 20,
+        airFlowMode: 'mass',
+        airMassFlow: 15,
+        steps: 20,
+      },
+      {
+        ...EXCEL_INPUTS,
+        airDryBulb: 0,
+        airRelHumidity: 80,
+        waterHot: 20,
+        waterCold: 10,
+        waterFlow: 8,
+        airFlowMode: 'mass',
+        airMassFlow: 7,
+        steps: 12,
+      },
+      {
+        ...EXCEL_INPUTS,
+        airDryBulb: 28,
+        airRelHumidity: 95,
+        waterHot: 40,
+        waterCold: 30,
+        waterFlow: 10,
+        airFlowMode: 'mass',
+        airMassFlow: 9,
+        steps: 18,
+      },
+      {
+        ...EXCEL_INPUTS,
+        airDryBulb: 15,
+        airRelHumidity: 40,
+        waterHot: 30,
+        waterCold: 20,
+        waterFlow: 10,
+        airFlowMode: 'mass',
+        airMassFlow: 8,
+        steps: 16,
+      },
+      {
+        ...EXCEL_INPUTS,
+        airDryBulb: 15,
+        airRelHumidity: 40,
+        waterHot: 30,
+        waterCold: 20,
+        waterFlow: 10,
+        airFlowMode: 'mass',
+        airMassFlow: 25,
+        steps: 16,
+      },
+    ];
+
+    for (const inputs of cases) {
+      expect(validateInputs(inputs), JSON.stringify(inputs)).toEqual([]);
+      expectPhysical(solveDesign(inputs));
+    }
+  });
+
+  it('resuelve una muestra amplia de ejercicios físicamente posibles', () => {
+    let seed = 24680;
+    const random = () => {
+      seed = (seed * 1664525 + 1013904223) >>> 0;
+      return seed / 4294967296;
+    };
+    const pick = (lo: number, hi: number) => lo + (hi - lo) * random();
+    const logPick = (lo: number, hi: number) =>
+      Math.exp(pick(Math.log(lo), Math.log(hi)));
+
+    let accepted = 0;
+    let attempts = 0;
+    while (accepted < 60 && attempts < 6000) {
+      attempts += 1;
+      const pressure = pick(60000, 103000);
+      const airDryBulb = pick(-5, 45);
+      const airRelHumidity = pick(0, 98);
+      const pv =
+        (airRelHumidity / 100) * saturationPressurePa(airDryBulb);
+      if (pv >= pressure) continue;
+      const w1 = humidityRatio(pv, pressure);
+      const twb = wetBulbC(airDryBulb, w1, pressure);
+      if (!Number.isFinite(twb)) continue;
+
+      const waterCold = twb + pick(2, 15);
+      const waterHot = waterCold + pick(2, 18);
+      if (waterHot > 70) continue;
+      const ratio = pick(0.3, 3);
+      const qPerAir = ratio * CP_WATER * (waterHot - waterCold);
+      const h1 = moistAirEnthalpy(airDryBulb, w1);
+      const hSatHot = moistAirEnthalpy(
+        waterHot,
+        humidityRatio(saturationPressurePa(waterHot), pressure),
+      );
+      // Stay clearly inside the thermodynamic feasibility envelope.
+      if (qPerAir > 0.75 * (hSatHot - h1)) continue;
+
+      const waterFlow = logPick(0.2, 1000);
+      const inputs: TowerInputs = {
+        waterFlow,
+        waterHot,
+        waterCold,
+        airFlow: 0,
+        airMassFlow: waterFlow / ratio,
+        airFlowMode: 'mass',
+        airDryBulb,
+        airRelHumidity,
+        pressure,
+        lewis: 0.8989,
+        steps: Math.round(pick(2, 60)),
+        w2: 0.024,
+        dh: 3.1,
+      };
+      if (validateInputs(inputs).length > 0) continue;
+      accepted += 1;
+      expectPhysical(solveDesign(inputs));
+    }
+
+    expect(accepted).toBe(60);
+  });
+
+  it('refina la malla cuando N es demasiado pequeño para el salto térmico', () => {
+    const coarse: TowerInputs = {
+      ...EXCEL_INPUTS,
+      waterFlow: 46.52556658140611,
+      waterHot: 28.010106012926514,
+      waterCold: 17.622097736693064,
+      airFlow: 0,
+      airMassFlow: 46.52556658140611 / 1.3119322230108084,
+      airFlowMode: 'mass',
+      airDryBulb: 26.316920154960826,
+      airRelHumidity: 35.86199811426923,
+      pressure: 75908.00306946039,
+      steps: 10,
+    };
+
+    expect(validateInputs(coarse)).toEqual([]);
+    const result = solveDesign(coarse);
+    expect(result.intervals.length).toBeGreaterThan(10);
+    expectPhysical(result);
+  });
+
+  it('mantiene la columna corregida aunque los supuestos del Excel no sean físicos', () => {
+    const bundle = calculateAll({ ...EXCEL_INPUTS, w2: 0.2, dh: 100 });
+
+    expect(bundle.literal).toBeNull();
+    expect(bundle.literalError).toBeTruthy();
+    expect(bundle.corrected.converged).toBe(true);
+    expectPhysical(bundle.corrected);
+  });
+
+  it('da el mismo resultado en modo másico con un caudal distinto', () => {
+    const massInputs: TowerInputs = {
+      ...EXCEL_INPUTS,
+      airFlowMode: 'mass',
+      airMassFlow: 6,
+    };
+    const volumetricInputs: TowerInputs = {
+      ...massInputs,
+      airFlowMode: 'volumetric',
+      airFlow: 6 * inletSpecificVolume(massInputs),
+    };
+
+    const mass = calculateAll(massInputs);
+    const volumetric = calculateAll(volumetricInputs);
+    expect(mass.literal).not.toBeNull();
+    expect(volumetric.literal).not.toBeNull();
+    close(mass.corrected.ntu, volumetric.corrected.ntu, 1e-12);
+    close(mass.corrected.ct, volumetric.corrected.ct, 1e-12);
+    close(mass.corrected.qAir, volumetric.corrected.qAir, 1e-12);
+    close(mass.literal!.ntu, volumetric.literal!.ntu, 1e-12);
+  });
+
+  it('acepta aire completamente seco', () => {
+    const dry: TowerInputs = { ...EXCEL_INPUTS, airRelHumidity: 0 };
+    expect(validateInputs(dry)).toEqual([]);
+    expectPhysical(solveDesign(dry));
   });
 });
 
@@ -185,14 +447,31 @@ describe('validación de entradas', () => {
     expect(errors.join(' ')).toContain('incrementos');
   });
 
-  it('rechaza W₂ menor que la humedad del aire', () => {
+  it('acepta una W₂ inicial distinta porque el solver la corrige', () => {
     const errors = validateInputs({ ...EXCEL_INPUTS, w2: 0.005 });
-    expect(errors.join(' ')).toContain('W₂');
+    expect(errors).toEqual([]);
+    const result = solveDesign({ ...EXCEL_INPUTS, w2: 0.005 });
+    close(result.w2, 0.024361055209, 1e-7);
+    close(result.ntu, 0.547084924287, 1e-7);
   });
 
   it('rechaza una presión menor que la presión de vapor', () => {
     const errors = validateInputs({ ...EXCEL_INPUTS, pressure: 500 });
     expect(errors.join(' ')).toContain('presión');
+  });
+
+  it('rechaza un caudal de aire insuficiente para el salto térmico', () => {
+    const errors = validateInputs({
+      ...EXCEL_INPUTS,
+      airFlowMode: 'mass',
+      airMassFlow: 0.2,
+    });
+    expect(errors.join(' ')).toContain('caudal de aire');
+  });
+
+  it('rechaza una salida de agua por debajo del bulbo húmedo', () => {
+    const errors = validateInputs({ ...EXCEL_INPUTS, waterCold: 5 });
+    expect(errors.join(' ')).toContain('bulbo húmedo');
   });
 
   it('rechaza un número de Lewis inválido', () => {

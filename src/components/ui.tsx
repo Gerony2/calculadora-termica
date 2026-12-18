@@ -1,15 +1,17 @@
 import { useEffect, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
+import { parseDecimalInput } from '../lib/form';
 
 interface NumberFieldProps {
   label: string;
-  value: number;
-  onChange: (value: number) => void;
+  value: number | null;
+  onChange: (value: number | null) => void;
   unit?: string;
   step?: number | 'any';
   min?: number;
   max?: number;
   hint?: string;
+  placeholder?: string;
   disabled?: boolean;
 }
 
@@ -22,6 +24,7 @@ export function NumberField({
   min,
   max,
   hint,
+  placeholder,
   disabled,
 }: NumberFieldProps) {
   const [draft, setDraft] = useState(() => draftFromValue(value));
@@ -40,9 +43,12 @@ export function NumberField({
       <span className="field__control">
         <input
           className="field__input"
-          type="number"
+          type="text"
           inputMode="decimal"
+          autoComplete="off"
+          spellCheck={false}
           value={draft}
+          placeholder={placeholder}
           step={step}
           min={min}
           max={max}
@@ -57,8 +63,7 @@ export function NumberField({
           onChange={(event) => {
             const text = event.target.value;
             setDraft(text);
-            const parsed = Number(text.replace(',', '.'));
-            if (text.trim() !== '' && Number.isFinite(parsed)) onChange(parsed);
+            onChange(parseDecimalInput(text));
           }}
         />
         {unit ? <span className="field__unit">{unit}</span> : null}
@@ -67,8 +72,11 @@ export function NumberField({
   );
 }
 
-function draftFromValue(value: number): string {
-  return Number.isFinite(value) ? String(value) : '';
+function draftFromValue(value: number | null): string {
+  if (value === null || !Number.isFinite(value)) return '';
+  // Round for display only: converted values (e.g. m³/s → kg/s) carry many
+  // digits, while the state keeps full precision.
+  return String(Number(value.toFixed(6)));
 }
 
 export function FieldGroup({
